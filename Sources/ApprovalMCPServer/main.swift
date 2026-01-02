@@ -44,8 +44,29 @@ actor ApprovalServer {
   private let server: Server
   private var activeRequests: [String: ActiveRequest] = [:]
 
+  /// Instance ID from environment for multi-instance support
+  /// When set, uses instance-specific notification names to avoid conflicts
+  private let instanceId: String?
+
+  /// Notification name for sending approval requests to ClaudeCodeUI
+  private var approvalRequestNotificationName: String {
+    if let instanceId = instanceId {
+      return "ClaudeCodeUIApprovalRequest_\(instanceId)"
+    }
+    return "ClaudeCodeUIApprovalRequest"
+  }
+
+  /// Notification name for receiving approval responses from ClaudeCodeUI
+  private var approvalResponseNotificationName: String {
+    if let instanceId = instanceId {
+      return "ClaudeCodeUIApprovalResponse_\(instanceId)"
+    }
+    return "ClaudeCodeUIApprovalResponse"
+  }
+
   init(logger: Logger) {
     self.logger = logger
+    self.instanceId = ProcessInfo.processInfo.environment["CLAUDE_CODE_UI_INSTANCE_ID"]
 
     // Create MCP server with approval tool capability
     self.server = Server(
@@ -236,6 +257,8 @@ actor ApprovalServer {
     let timeoutBox = TimeoutTaskBox()
 
     let notificationCenter = DistributedNotificationCenter.default()
+    // Capture the notification name for use in the closure (actor isolation)
+    let responseNotificationName = approvalResponseNotificationName
 
     var observer: NSObjectProtocol!
     var timeoutTask: Task<Void, Never>!
@@ -243,7 +266,7 @@ actor ApprovalServer {
     let responseTask = Task<IPCResponse, Swift.Error> {
       return try await withCheckedThrowingContinuation { continuation in
         observer = notificationCenter.addObserver(
-          forName: NSNotification.Name("ClaudeCodeUIApprovalResponse"),
+          forName: NSNotification.Name(responseNotificationName),
           object: nil,
           queue: .main
         ) { [weak self] notification in
@@ -342,20 +365,21 @@ actor ApprovalServer {
   private func sendIPCRequest(_ request: IPCRequest) throws {
     let encoder = JSONEncoder()
     let requestData = try encoder.encode(request)
-    
+
     let userInfo = ["request": requestData]
-    
+
     let notificationCenter = DistributedNotificationCenter.default()
     // IMPORTANT: Use deliverImmediately: true to ensure the notification is sent
     // immediately regardless of the ClaudeCodeUI app's state (background/foreground).
     // This prevents approval requests from being queued until the app becomes active.
+    // NOTE: Uses instance-specific notification name for multi-instance support.
     notificationCenter.post(
-      name: NSNotification.Name("ClaudeCodeUIApprovalRequest"),
+      name: NSNotification.Name(approvalRequestNotificationName),
       object: nil,
       userInfo: userInfo
     )
-    
-    logger.info("Sent IPC approval request for \(request.toolUseId)")
+
+    logger.info("Sent IPC approval request for \(request.toolUseId) via \(approvalRequestNotificationName)")
   }
   
   /// Add timeout wrapper for async operations
@@ -444,7 +468,16 @@ actor ApprovalServer {
   /// Run the MCP server
   func run() async throws {
     logger.info("Starting Approval MCP Server...")
-    
+
+    // Log instance ID and notification names for debugging
+    if let instanceId = instanceId {
+      logger.info("Multi-instance mode enabled with ID: \(instanceId)")
+    } else {
+      logger.info("Running in single-instance mode (no CLAUDE_CODE_UI_INSTANCE_ID)")
+    }
+    logger.info("Request notification: \(approvalRequestNotificationName)")
+    logger.info("Response notification: \(approvalResponseNotificationName)")
+
     // Set up handlers first
     await setupHandlers()
     
